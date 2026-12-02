@@ -15,8 +15,34 @@ import type {
 } from "@/lib/types";
 
 const DEFAULT_GEMINI_MODEL = "gemini-3.5-flash-lite";
-const MAX_PARALLEL_GEMINI_EXTRACTIONS = 4;
+const MAX_PARALLEL_GEMINI_EXTRACTIONS = 2;
 const MAX_PAGE_CHARS = 20_000;
+
+function isRateLimitError(err: unknown): boolean {
+  const status =
+    (err as { status?: number })?.status ??
+    (err as { statusCode?: number })?.statusCode;
+  if (status === 429) return true;
+  const msg = String((err as { message?: unknown })?.message ?? "").toLowerCase();
+  return msg.includes("429") || msg.includes("quota") || msg.includes("resource_exhausted");
+}
+
+async function withGeminiRetry<T>(fn: () => Promise<T>, maxRetries = 3): Promise<T> {
+  for (let attempt = 0; attempt <= maxRetries; attempt++) {
+    try {
+      return await fn();
+    } catch (err) {
+      if (isRateLimitError(err) && attempt < maxRetries) {
+        const delayMs = 5000 * (attempt + 1);
+        console.warn(`[Gemini] Rate limited (429); retrying in ${delayMs}ms...`);
+        await new Promise((r) => setTimeout(r, delayMs));
+        continue;
+      }
+      throw err;
+    }
+  }
+  throw new Error("Unreachable");
+}
 
 const geminiExtractLimiter = createLimiter(MAX_PARALLEL_GEMINI_EXTRACTIONS);
 
@@ -101,7 +127,8 @@ Analyze the request and return JSON with:
 - "search_queries": exactly 5 short, specific search queries combining the student's keywords with opportunity phrases like "internship apply", "hackathon registration open", "scholarship 2026-27 last date", "fellowship 2027 apply", tailored for India.`;
 
   try {
-    const response = await ai.models.generateContent({
+    const response = await withGeminiRetry(() =>
+      ai.models.generateContent({
       model,
       contents: prompt,
       config: {
@@ -141,7 +168,7 @@ Analyze the request and return JSON with:
           ],
         },
       },
-    });
+    }));
 
     const parsed = parseJsonResponse<Partial<UnderstoodQuery>>(response.text, {});
     const validCategories = (parsed.categories ?? []).filter((cat): cat is OpportunityCategory =>
@@ -192,7 +219,8 @@ Search results:
 ${JSON.stringify(compactResults, null, 2)}`;
 
   try {
-    const response = await ai.models.generateContent({
+    const response = await withGeminiRetry(() =>
+      ai.models.generateContent({
       model,
       contents: prompt,
       config: {
@@ -209,7 +237,7 @@ ${JSON.stringify(compactResults, null, 2)}`;
           },
         },
       },
-    });
+    }));
 
     const parsed = parseJsonResponse<TriagedUrl[]>(response.text, []);
     const validUrlSet = new Set(results.map((r) => r.url));
@@ -287,7 +315,8 @@ ${trimmedText}
 ---`;
 
     try {
-      const response = await ai.models.generateContent({
+      const response = await withGeminiRetry(() =>
+      ai.models.generateContent({
         model,
         contents: prompt,
         config: {
@@ -334,7 +363,7 @@ ${trimmedText}
             },
           },
         },
-      });
+      }));
 
       const parsed = parseJsonResponse<ExtractedOpportunity[]>(response.text, []);
       if (!Array.isArray(parsed)) return [];
